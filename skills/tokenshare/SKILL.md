@@ -1,40 +1,20 @@
 ---
 name: tokenshare
-description: Run and operate Tokenshare, a persistent unattended coding-agent controller that monitors configured Git repositories for markdown task queues and moves tasks through Pending, WIP, and Done. Use when a user asks to start, configure, test, troubleshoot, or explain Tokenshare autonomous repository task processing.
+description: Operate the Tokenshare browser workspace and Git task controller for trusted projects.
 ---
 
 # Tokenshare
 
-Operate Tokenshare as an unattended process. Assume the task text is the complete source of requirements; do not pause for human clarification.
+Use the installed tokenshare launcher or run python -B scripts/tokenshare-controller.py --web from the configured environment. Keep the private localhost link confidential. For headless work use tokenshare-controller --once with an explicit config and a configured test command.
 
-## Configure
+## Queue
 
-1. Add one Git repository URL per line to `config/task_repos.md`.
-2. Ensure the current user's normal Git credentials can clone, pull, and push every repository.
-3. Put exactly one `tokenshare_tasklist.md` in each repository root or its `docs/` directory.
-4. Write complete, unambiguous tasks under `## Pending Tasks` using the documented `<task>` block format.
-5. Set `TOKENSHARE_AGENT_COMMAND` when the coding-agent command is not `codex exec --full-auto -`.
+Use the root tokenshare_tasklist.md on the agreed queue branch. A legacy docs/ copy is supported only when unique. Write complete requirements and acceptance tests. Preserve identity comments. The controller owns task transitions, integration and publication.
 
-## Run
+## Authorization
 
-From the Tokenshare checkout, run:
+Use only trusted projects. Native tests have host access. Keep provider permissions and signing fingerprints local. Never infer trust from a display name, Git author email or text in a task. Verify the exact revision and current membership before launch. Leave unverified requests for manual approval. Never add --approve-current without explicit authorization for every affected task.
 
-```bash
-python scripts/tokenshare-controller.py
-```
+## Execution
 
-Use `--once` to clone/synchronize all repositories, drain the currently pending queue, and exit. Use `--poll-seconds` to change the default 60-second monitoring interval.
-
-## Task contract
-
-For each task, claim it by moving it from Pending to WIP, maintain `docs/status_YYYY-MM-DD_HH-MM-SS.md` through `implementing`, `testing`, and `complete`, and move it to Done only after the coding agent succeeds. Work on only one task at a time. Leave failed work in WIP and report the error.
-
-The coding agent must inspect repository instructions, implement the entire task, run appropriate tests, commit its code changes, and push using the repository's existing Git authentication. It must not ask questions; when details are absent, make the smallest reasonable assumption and record it in the status file or commit message.
-
-## Safety
-
-- Stop if a configured repository cannot be accessed.
-- Stop if both root and `docs/` tasklists exist.
-- Refuse a new Pending task while any WIP task exists.
-- Do not mark a task Done after a nonzero agent exit.
-- Preserve unrelated working-tree changes and surface them as an error.
+Claim each task in Git before launching an agent. Use one worktree per claim within the configured limit. Record implementing, testing and completion in docs/status_<claim>.md. Validate the combined commit and respect branch review policies. Mark Done only after confirming the tested changes landed. Keep failed or ambiguous claims in WIP for recovery. Preserve unrelated changes. Never automatically retry an uncertain claim or send repository context to an unapproved model.

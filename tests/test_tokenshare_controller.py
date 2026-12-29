@@ -2,12 +2,11 @@ from __future__ import annotations
 
 import importlib.util
 import os
-from pathlib import Path
 import subprocess
 import sys
 import tempfile
 import unittest
-
+from pathlib import Path
 
 SCRIPT = Path(__file__).parents[1] / "scripts" / "tokenshare-controller.py"
 SPEC = importlib.util.spec_from_file_location("tokenshare_controller", SCRIPT)
@@ -39,10 +38,13 @@ TWO_TASKS = TASKLIST.replace(
 class TaskParsingTests(unittest.TestCase):
     def test_parses_and_moves_task_between_sections(self):
         tasks = controller.parse_tasks(TASKLIST)
-        self.assertEqual([(task.state, task.title) for task in tasks], [
-            ("Pending", "Implement Awesome Feature"),
-            ("Done", "Existing Feature"),
-        ])
+        self.assertEqual(
+            [(task.state, task.title) for task in tasks],
+            [
+                ("Pending", "Implement Awesome Feature"),
+                ("Done", "Existing Feature"),
+            ],
+        )
 
         moved = controller.transition_task(TASKLIST, tasks[0], "WIP")
         parsed = controller.parse_tasks(moved)
@@ -59,9 +61,15 @@ class TaskParsingTests(unittest.TestCase):
             root = Path(directory)
             (root / "docs").mkdir()
             (root / "tokenshare_tasklist.md").write_text(TASKLIST, encoding="utf-8")
-            self.assertEqual(controller.find_tasklist(root), root / "tokenshare_tasklist.md")
-            (root / "docs" / "tokenshare_tasklist.md").write_text(TASKLIST, encoding="utf-8")
-            with self.assertRaisesRegex(controller.TokenshareError, "Both root and docs"):
+            self.assertEqual(
+                controller.find_tasklist(root), root / "tokenshare_tasklist.md"
+            )
+            (root / "docs" / "tokenshare_tasklist.md").write_text(
+                TASKLIST, encoding="utf-8"
+            )
+            with self.assertRaisesRegex(
+                controller.TokenshareError, "Both root and docs"
+            ):
                 controller.find_tasklist(root)
 
     def test_reads_markdown_config(self):
@@ -82,8 +90,12 @@ class TaskParsingTests(unittest.TestCase):
 class ControllerIntegrationTests(unittest.TestCase):
     def git(self, *args, cwd=None, env=None):
         subprocess.run(
-            ["git", *args], cwd=cwd, env=env, check=True,
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            ["git", *args],
+            cwd=cwd,
+            env=env,
+            check=True,
+            capture_output=True,
+            text=True,
         )
 
     def test_once_clones_runs_agent_and_pushes_done_state(self):
@@ -107,8 +119,8 @@ class ControllerIntegrationTests(unittest.TestCase):
             fake_agent.write_text(
                 "import pathlib, sys\n"
                 "sys.stdin.read()\n"
-                "pathlib.Path('agent-ran.txt').write_text('ok\\n', encoding='utf-8')\n"
-                "pathlib.Path('agent-ran.txt').unlink()\n",
+                "pathlib.Path('agent-ran.txt').open('a').write('ok\\n')\n"
+                "pathlib.Path('agent-ran.txt').open('a').write('phase\\n')\n",
                 encoding="utf-8",
             )
             config = root / "task_repos.md"
@@ -128,10 +140,16 @@ class ControllerIntegrationTests(unittest.TestCase):
             try:
                 result = controller.main(
                     [
-                        "--config", str(config),
-                        "--workspace", str(workspace),
-                        "--agent-command", command,
+                        "--config",
+                        str(config),
+                        "--workspace",
+                        str(workspace),
+                        "--agent-command",
+                        command,
                         "--once",
+                        "--approve-current",
+                        "--test-command",
+                        f'"{sys.executable}" -c "print(1)"',
                     ]
                 )
             finally:

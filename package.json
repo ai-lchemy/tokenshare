@@ -1,0 +1,23 @@
+{
+  "name": "tokenshare",
+  "private": true,
+  "scripts": {
+    "build": "tsc --noEmit && vite build",
+    "format": "prettier --write web"
+  },
+  "dependencies": {
+    "react": "^19",
+    "react-dom": "^19",
+    "@xterm/xterm": "^6",
+    "@xterm/addon-fit": "^0.11",
+    "lucide-react": "^0.577",
+    "dockview": "^4"
+  },
+  "devDependencies": {
+    "@types/react": "^19",
+    "@types/react-dom": "^19",
+    "typescript": "^5",
+    "vite": "^7",
+    "prettier": "^3"
+  }
+}

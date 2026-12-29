@@ -1,0 +1,6 @@
+fastapi>=0.115,<1
+uvicorn[standard]>=0.34,<1
+pywinpty>=2; sys_platform == "win32"
+pexpect>=4.9; sys_platform != "win32"
+keyring>=25
+httpx>=0.28,<1
