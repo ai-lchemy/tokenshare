@@ -9,6 +9,7 @@ import webbrowser
 from pathlib import Path
 
 import agents
+import git_accounts
 import review
 import workspaces
 import models
@@ -293,6 +294,13 @@ def dispatch(action, d):
         return {}
     if action == "agent-info":
         return agents.info(d["agent"])
+    if action == "git-accounts":
+        return git_accounts.accounts()
+    if action == "git-login":
+        return git_accounts.connect(d["provider"])
+    if action == "git-identity":
+        check(d["path"] in repos(), "Select a connected repository")
+        return git_accounts.identity(d["path"], d)
     if action == "agents":
         from concurrent.futures import ThreadPoolExecutor
 

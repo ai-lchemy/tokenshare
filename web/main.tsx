@@ -218,6 +218,31 @@ function App() {
     window.addEventListener("keydown", key);
     return () => window.removeEventListener("keydown", key);
   }, []);
+  const [connectError, report] = state("");
+  async function connectRepo() {
+    if (busy) return;
+    B(true);
+    report("");
+    try {
+      const r = await call("connect", {
+        url: url.trim().replace("https\\://", "https://"),
+      });
+      await refresh();
+      select(r.path);
+      open("");
+      U("");
+    } catch (e) {
+      report(
+        /could not read Username|authentication failed|terminal prompts disabled|repository not found/i.test(
+          e.message,
+        )
+          ? "Git couldn’t access this repository. Sign in below and check that your account has access."
+          : e.message,
+      );
+    } finally {
+      B(false);
+    }
+  }
   function attach(s: any) {
     panel(
       s.id,
@@ -610,37 +635,33 @@ function App() {
               <form
                 onSubmit={async (e) => {
                   e.preventDefault();
-                  B(true);
-                  try {
-                    const r = await call("connect", { url });
-                    await refresh();
-                    select(r.path);
-                    open("");
-                    U("");
-                  } finally {
-                    B(false);
-                  }
+                  await connectRepo();
                 }}
               >
                 <p>
-                  Connect a trusted Git repository containing
-                  tokenshare_tasklist.md. Uses your existing Git credentials.
+                  Connect a trusted Git repository. For a private project, paste
+                  its HTTPS URL and choose Sign in &amp; connect.
                 </p>
                 <input
                   required
                   list="urls"
                   placeholder="Repository URL or local path"
                   value={url}
-                  onChange={(e) => U(e.target.value)}
+                  onChange={(e) => {
+                    report("");
+                    U(e.target.value);
+                  }}
                 />
                 <datalist id="urls">
                   {data.configured.map((s) => (
                     <option key={s}>{s}</option>
                   ))}
                 </datalist>
+                {connectError && <p role="alert">{connectError}</p>}
                 <button className="primary" disabled={busy}>
                   {busy ? "Connecting…" : "Connect repository"}
                 </button>
+                <GitAccounts url={url} retry={connectRepo} />
               </form>
             )}
             {modal === "Terminal" && (
@@ -671,11 +692,13 @@ function App() {
                 ))}
               </>
             )}
+            {modal === "Git accounts" && <GitAccounts />}
             {modal === "Prune old worktrees" && <Worktrees />}
             {modal === "Settings" && (
               <>
                 {[
                   "Repositories",
+                  "Git accounts",
                   "Permissions",
                   "Models",
                   "Inference",
@@ -1693,6 +1716,123 @@ function Agents() {
     </div>
   );
 }
+function GitAccounts({
+  url = "",
+  retry,
+}: {
+  url?: string;
+  retry?: () => Promise<void>;
+}) {
+  const { path } = use();
+  const [data, set] = state<any>(null),
+    [busy, wait] = state(""),
+    [msg, note] = state(""),
+    [identity, edit] = state<any>(null);
+  let host = "";
+  try {
+    const u = new URL(url.trim().replace("https\\://", "https://"));
+    if (u.protocol === "https:" && !u.username && !u.password && !u.port)
+      host = u.hostname;
+  } catch {}
+  async function refresh() {
+    set(await call("git-accounts"));
+  }
+  effect(() => {
+    void refresh();
+    if (path && !retry) call("git-identity", { path }).then(edit);
+  }, [path]);
+  async function login(p) {
+    wait(p.provider);
+    note("Finish sign-in in the browser on the controller computer.");
+    try {
+      await call("git-login", { provider: p.provider });
+      await refresh();
+      note("Git login saved for " + p.host);
+      if (retry && host === p.host) await retry();
+    } catch (e) {
+      note(e.message);
+    } finally {
+      wait("");
+    }
+  }
+  return (
+    <div className="git-accounts">
+      <h3>Git accounts</h3>
+      {!data ? (
+        <p>Checking sign-in…</p>
+      ) : !data.available ? (
+        <p>
+          For browser sign-in,{" "}
+          <a
+            href="https://github.com/git-ecosystem/git-credential-manager/blob/main/docs/install.md"
+            target="_blank"
+            rel="noreferrer"
+          >
+            install Git Credential Manager
+          </a>{" "}
+          and reopen this panel.
+        </p>
+      ) : (
+        <>
+          {data.providers.map((p) => (
+            <div className="agent-line" key={p.host}>
+              <strong>{p.provider}</strong>
+              <span>{p.connected ? "Login saved" : p.host}</span>
+              <button type="button" disabled={!!busy} onClick={() => login(p)}>
+                {busy === p.provider
+                  ? "Waiting…"
+                  : retry && host === p.host
+                    ? "Sign in & connect"
+                    : p.connected
+                      ? "Sign in again"
+                      : "Sign in"}
+              </button>
+            </div>
+          ))}
+          <p>
+            For HTTPS repositories.{" "}
+            {data.temporary
+              ? "Git keeps credentials in memory for up to eight hours."
+              : "Git Credential Manager stores the login."}
+          </p>
+        </>
+      )}
+      {identity && (
+        <>
+          <h3>Commit identity · {name(path)}</h3>
+          <p>
+            Use your name and a verified or private commit email for this
+            repository.
+          </p>
+          <input
+            aria-label="Commit author"
+            placeholder="Your name"
+            value={identity.name}
+            onChange={(e) => edit({ ...identity, name: e.target.value })}
+          />
+          <input
+            type="email"
+            aria-label="Commit email"
+            placeholder="Commit email"
+            value={identity.email}
+            onChange={(e) => edit({ ...identity, email: e.target.value })}
+          />
+          <button
+            type="button"
+            onClick={async () => {
+              edit(await call("git-identity", { path, ...identity }));
+              note("Saved for " + name(path));
+            }}
+          >
+            Save identity
+          </button>
+        </>
+      )}
+      {msg && <p role="status">{msg}</p>}
+    </div>
+  );
+}
+
 function Worktrees() {
   const { open, attach, refresh } = use();
   const [rows, setRows] = state<any[]>([]),

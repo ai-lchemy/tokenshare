@@ -730,3 +730,22 @@ pre {
     grid-template-columns: 1fr;
   }
 }
+.git-accounts {
+  border-top: 1px solid var(--line);
+  margin-top: 10px;
+}
+.git-accounts .agent-line strong {
+  min-width: 74px;
+  color: var(--text);
+}
+.git-accounts p,
+.git-accounts input {
+  font-size: 13px;
+  margin: 8px 0;
+  overflow-wrap: anywhere;
+}
+.git-accounts a,
+.git-accounts [role="status"],
+form [role="alert"] {
+  color: var(--a);
+}

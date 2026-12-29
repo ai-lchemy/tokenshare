@@ -85,6 +85,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     import agents
 
     agents.activate()
+    import git_accounts
+
+    git_accounts.configure_process()
     args = build_parser().parse_args(argv)
     if args.web:
         from service import serve

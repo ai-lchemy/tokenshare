@@ -26,6 +26,14 @@ python -B scripts/tokenshare-controller.py --web
 
 The default address is 127.0.0.1:8765. The private link printed at startup grants access to a local shell. Keep it private. Use `--port` to change ports or `--no-browser` to suppress browser launch. Each restart issues a new link. Only the local service owns terminals. A browser refresh reconnects while the service is running.
 
+## Git accounts
+
+In **Connect repository**, paste an HTTPS URL and choose **Sign in & connect** for GitHub, GitLab or Bitbucket Cloud. Complete authorization in the controller computer’s browser. Tokenshare retries the connection automatically. For a private project, the authorized account must already have access and may need organization approval. SSH remotes still use your SSH setup.
+
+Install [Git Credential Manager](https://github.com/git-ecosystem/git-credential-manager/blob/main/docs/install.md) on the controller computer. Tokenshare configures the helper for the selected host in its own processes. Linux defaults to an eight-hour in-memory Git cache unless you supply a credential store. A saved login does not guarantee access to every repository. Tokenshare stores the enabled host preference separately from credentials.
+
+**Settings → Git accounts** also lets you set a commit name and email for the selected repository. These values identify the author of commits. They do not grant access to private repositories.
+
 ## First task
 
 1. **Connect repository** clones into ~/tokenshare-dev. Paste a URL without embedded secrets or choose a configured URL. The GUI does not clone every entry on startup. Only connect projects you trust.
