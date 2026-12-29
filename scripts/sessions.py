@@ -23,7 +23,7 @@ def log(name, state, message):
 
 
 class Session:
-    def __init__(self, name, argv, path, managed=False):
+    def __init__(self, name, argv, path, managed=False, env_extra=None):
         argv = executable(argv)
         exe = argv[0]
         check(exe, argv[0] + " is not installed or not on PATH")
@@ -37,7 +37,7 @@ class Session:
         self.last = time.time()
         self.code = None
         self.done = threading.Event()
-        env = dict(limited_env(), TERM="xterm-256color")
+        env = dict(limited_env(), TERM="xterm-256color", **(env_extra or {}))
         if os.name == "nt":
             from winpty import PtyProcess
 
@@ -74,7 +74,9 @@ class Session:
                     self.data = (self.data + chunk)[-200000:]
                     self.offset += len(chunk)
                     self.last = time.time()
-        except Exception as exc:  # noqa: BLE001 - report worker or API failures without killing the service
+        except (
+            Exception
+        ) as exc:  # noqa: BLE001 - report worker or API failures without killing the service
             if type(exc).__name__ not in ("EOFError", "EOF"):
                 log(self.name, "blocked", exc)
         finally:
@@ -90,15 +92,31 @@ class Session:
         state = (
             "stopped"
             if self.done.is_set()
-            else "active"
-            if elapsed < 4
-            else "unknown"
-            if self.managed
-            else "dormant"
-            if elapsed > 300
-            else "idle"
+            else (
+                "active"
+                if elapsed < 4
+                else (
+                    "unknown"
+                    if self.managed
+                    else "dormant" if elapsed > 300 else "idle"
+                )
+            )
         )
-        return {"id": self.id, "name": self.name, "path": self.path, "state": state}
+        info = {"id": self.id, "name": self.name, "path": self.path, "state": state}
+        r = getattr(self, "workspace", None)
+        if r:
+            info.update(
+                agent=r["agent"],
+                push=self.push,
+                isolated=r["isolated"],
+                branch=r["branch"],
+                target=r["target"],
+                repo=r["repo"],
+                warning=r["warning"],
+                review=r.get("review"),
+                checking=self.review_lock.locked(),
+            )
+        return info
 
     async def attach(self, ws):
 

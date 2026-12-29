@@ -40,6 +40,13 @@ class QueueTests(unittest.TestCase):
         git(self.repo, "push", "-u", "origin", "HEAD")
         git(self.repo, "remote", "set-head", "origin", "-a")
         self.p = Project(self.repo)
+        self.reviewer = self.root / "reviewer.py"
+        self.reviewer.write_text("""import sys,json
+assert 'criterion' in sys.stdin.read()
+print(json.dumps([dict(index=1,result="pass",evidence="fixture reviewed")]))
+""")
+        self.command = f'"{sys.executable}" "{self.reviewer}"'
+
         self.id = uid()
         self.p.submit("Same title", "First", self.id)
         self.item = self.p.list()[0]
@@ -86,6 +93,7 @@ class QueueTests(unittest.TestCase):
             agent,
             f"\"{sys.executable}\" -c \"import pathlib; assert pathlib.Path('feature.txt').read_text()=='working'\"",
             lambda: True,
+            reviewer_command=self.command,
         )
         self.assertEqual(self.p.list()[0]["state"], "Done")
         self.assertEqual(
@@ -119,7 +127,11 @@ class QueueTests(unittest.TestCase):
             self.assertRaisesRegex(RuntimeError, "disconnect"),
         ):
             self.p.execute(
-                self.item, agent, f'"{sys.executable}" -c "print(1)"', lambda: True
+                self.item,
+                agent,
+                f'"{sys.executable}" -c "print(1)"',
+                lambda: True,
+                reviewer_command=self.command,
             )
         restored = Project(self.repo)
         row = restored.list()[0]
@@ -129,6 +141,8 @@ class QueueTests(unittest.TestCase):
 
     def test_failed_checks_do_not_publish(self):
         def agent(path, prompt, phase):
+            if phase == "revising":
+                raise Error("Tests failed")
             (path / "broken.txt").write_text("no")
 
         with self.assertRaisesRegex(Error, "Tests failed"):

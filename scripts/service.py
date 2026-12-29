@@ -8,11 +8,14 @@ import time
 import webbrowser
 from pathlib import Path
 
+import agents
+import review
+import workspaces
 import models
 import uvicorn
 from engine import Error, Project, check, git
 from fastapi import FastAPI, Request, WebSocket
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from sessions import Session, events, log, sessions
 from state import allowed, save, settings
@@ -23,6 +26,7 @@ secret = secrets.token_urlsafe(32)
 origin = ""
 lock = threading.RLock()
 active = set()
+stops = {}
 root = Path(__file__).resolve().parents[1]
 shells = {
     "PowerShell": ["pwsh" if shutil.which("pwsh") else "powershell", "-NoLogo"],
@@ -30,6 +34,7 @@ shells = {
     "Codex": ["codex"],
     "Claude": ["claude"],
     "OpenCode": ["opencode"],
+    "Pi": ["pi"],
 }
 
 
@@ -58,6 +63,27 @@ async def secure(r: Request, next_call):
     return response
 
 
+@app.post("/agent")
+def agent_api(request: Request, d: dict):
+    auth = request.headers.get("authorization", "")
+    session = next(
+        (
+            s
+            for s in list(sessions.values())
+            if hasattr(s, "token")
+            and secrets.compare_digest(auth, "Session " + s.token)
+        ),
+        None,
+    )
+    if not session or session.done.is_set():
+        return JSONResponse({"error": "Inactive agent session"}, 403)
+    try:
+        return workspaces.action(session, d["action"], d.get("data", {}))
+    except Exception as exc:
+        log(session.name, "blocked", str(exc))
+        return JSONResponse({"error": str(exc)[:500], "result": "blocked"}, 400)
+
+
 @app.websocket("/terminal/{sid}")
 async def terminal(ws: WebSocket, sid: str):
     if (
@@ -66,12 +92,15 @@ async def terminal(ws: WebSocket, sid: str):
         or sid not in sessions
     ):
         return await ws.close()
+    session = sessions.get(sid)
+    if session is None:
+        return await ws.close()
     await ws.accept()
     import asyncio
 
     if await asyncio.wait_for(ws.receive_text(), 5) != secret:
         return await ws.close()
-    await sessions[sid].attach(ws)
+    await session.attach(ws)
 
 
 def repos():
@@ -85,6 +114,7 @@ def config(path):
 def public_state():
     return {
         "repos": repos(),
+        "canCloseSessions": True,
         "sessions": [s.info() for s in list(sessions.values())],
         "events": events[:100],
         "models": models.config(),
@@ -92,6 +122,9 @@ def public_state():
         "shells": [k for k, v in shells.items() if shutil.which(v[0])],
         "configured": urls,
         "running": len(active),
+        "workers": [
+            dict(path=k[0], id=k[1], title=v[0]) for k, v in list(stops.items())
+        ],
     }
 
 
@@ -100,7 +133,7 @@ def launch(project, item, manual):
     key = (str(path), item["id"])
     cfg = project.cfg
     check(
-        cfg.get("trusted") and cfg.get("test"),
+        cfg.get("trusted") and (cfg.get("test") or len(review.detect(path)) == 1),
         "Trust the repo and configure its test command first",
     )
     with lock:
@@ -110,6 +143,8 @@ def launch(project, item, manual):
             "Agent limit reached",
         )
         active.add(key)
+        cancel = threading.Event()
+        stops[key] = (item["title"], cancel)
 
     def authorize():
         current = config(path)
@@ -121,9 +156,15 @@ def launch(project, item, manual):
             "Codex": ["codex", "exec", "--sandbox", "workspace-write", prompt],
             "Claude": ["claude", "-p", "--permission-mode", "acceptEdits", prompt],
             "OpenCode": ["opencode", "run", prompt],
+            "Pi": ["pi", "--no-session", "-p", prompt],
         }[name]
+        if cfg.get("agentModel"):
+            args[-1:-1] = ["--model", cfg["agentModel"]]
         s = Session(name + " · " + phase, args, folder, True)
-        s.done.wait()
+        while not s.done.wait(0.5):
+            if cancel.is_set():
+                s.proc.terminate(force=True)
+                raise Error("Task stopped")
         check(s.code == 0, "Agent stopped: " + str(s.code))
 
     def notify(status, value):
@@ -177,16 +218,20 @@ def launch(project, item, manual):
             project.execute(
                 item,
                 agent,
-                cfg["test"],
+                cfg.get("test", ""),
                 authorize,
                 notify,
                 repair if cfg.get("repair") else None,
+                cancelled=cancel.is_set,
             )
-        except Exception as exc:  # noqa: BLE001 - report worker or API failures without killing the service
+        except (
+            Exception
+        ) as exc:  # noqa: BLE001 - report worker or API failures without killing the service
             log(item["title"], "blocked", exc)
         finally:
             with lock:
                 active.discard(key)
+                stops.pop(key, None)
 
     threading.Thread(target=work, daemon=True).start()
 
@@ -204,7 +249,9 @@ def monitor(seconds):
                         launch(p, i, False)
                     elif (path, i["id"]) not in active:
                         p.reconcile(i)
-            except Exception as exc:  # noqa: BLE001 - report worker or API failures without killing the service
+            except (
+                Exception
+            ) as exc:  # noqa: BLE001 - report worker or API failures without killing the service
                 log(Path(path).name, "blocked", exc)
         time.sleep(max(5, seconds))
 
@@ -213,7 +260,9 @@ def monitor(seconds):
 def api(action: str, d: dict):
     try:
         return dispatch(action, d)
-    except Exception as exc:  # noqa: BLE001 - report worker or API failures without killing the service
+    except (
+        Exception
+    ) as exc:  # noqa: BLE001 - report worker or API failures without killing the service
         if isinstance(exc, subprocess.CalledProcessError):
             return JSONResponse(
                 {"error": "Process failed with status " + str(exc.returncode)}, 400
@@ -222,44 +271,56 @@ def api(action: str, d: dict):
 
 
 def dispatch(action, d):
+    if action == "codex-models":
+        return models.codex_models()
+    if action in ("codex-status", "codex-login"):
+        return models.codex_auth(action == "codex-login")
     if action == "benchmark":
         return models.benchmark()
     if action == "state":
         return public_state()
     if action == "models":
-        models.configure(d)
-        return {}
+        return models.configure(d)
     if action == "catalog":
         return models.catalog(d)
     if action == "relay":
         return models.relay(d)
-    if action == "chat":
-        c = models.config()[d["role"]]
-        check(c == d["expected"], "Provider changed. Review the destination.")
-        prices = None
-        if d.get("auto"):
-            quote = models.auto_cost(c, d["messages"])
-            if quote:
-                cost, prices = quote
-                with lock:
-                    day = "auto:" + time.strftime("%Y-%m-%d")
-                    reserved = settings(day).get("reserved", 0)
-                    budget = float(c.get("budget") or 0)
-                    check(
-                        0 < cost and reserved + cost <= budget,
-                        f"Auto budget exceeded. This request reserves up to ${cost:.4f}.",
-                    )
-                    save(day, {"reserved": reserved + cost})
-        if c["provider"] == "Borrowed":
-            return StreamingResponse(
-                models.borrowed(c, d["messages"]), media_type="text/plain"
-            )
-        return {"text": models.chat(c, d["messages"], prices=prices)}
+    if action == "stop-worker":
+        with lock:
+            task = stops.get((d["path"], d["id"]))
+            if task:
+                task[1].set()
+        return {}
+    if action == "agent-info":
+        return agents.info(d["agent"])
+    if action == "agents":
+        from concurrent.futures import ThreadPoolExecutor
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            return list(pool.map(lambda k: agents.info(k, True), agents.PACKAGES))
+    if action == "setup":
+        return agents.setup(d["agent"], d["step"])
+    if action == "worktrees":
+        return workspaces.archives()
+    if action == "prune":
+        return workspaces.prune(d)
+    if action in ("auto-push", "cancel-review"):
+        s = sessions.get(d["id"])
+        workspaces.require_session(s)
+        if action == "auto-push":
+            s.push = d["enabled"] is True
+        else:
+            s.cancel.set()
+        return {}
     if action == "disconnect":
         path = d["path"]
         with lock:
             check(
-                path in repos() and not any(k[0] == path for k in active),
+                path in repos()
+                and not any(k[0] == path for k in active)
+                and not any(
+                    s.workspace["repo"] == path for s in list(workspaces.jobs.values())
+                ),
                 "Stop tasks before disconnecting",
             )
             save(path, {})
@@ -276,16 +337,34 @@ def dispatch(action, d):
         with lock:
             save("repos", {"paths": list(dict.fromkeys(repos() + [path]))})
         return {"path": path}
+    if action == "close-session":
+        session = sessions.get(d["id"])
+        if session:
+            if hasattr(session, "cancel"):
+                session.cancel.set()
+            if not session.done.is_set():
+                session.proc.terminate(force=True)
+                check(
+                    session.done.wait(3), "Session is still running. Try closing again."
+                )
+            sessions.pop(session.id, None)
+        return {}
     if action == "stop":
         sessions[d["id"]].proc.terminate(force=True)
         return {}
     path = d.get("path", "")
     if action == "shell":
         check(not path or path in repos(), "Unknown workspace")
+        if d["shell"] in agents.PACKAGES and path:
+            return workspaces.launch(
+                path, d["shell"], origin.rsplit(":", 1)[1], d.get("recover")
+            )
         return Session(d["shell"], shells[d["shell"]], path or root).info()
     check(path in repos(), "Select a repository")
     if action == "configure":
         cfg = d["cfg"]
+        cfg.pop("detected", None)
+        cfg.pop("auto", None)
         if cfg.get("repair"):
             cfg["repairModel"] = models.config()["Smart"]
         cfg["origin"] = git(path, "remote", "get-url", "origin")
@@ -294,7 +373,7 @@ def dispatch(action, d):
         return {}
     cfg = config(path)
     if action == "preferences":
-        return cfg
+        return {**cfg, "detected": review.detect(path)}
     p = Project(path, cfg)
     if action == "initialize":
         p.initialize(d.get("dedicated"))
@@ -323,19 +402,12 @@ def dispatch(action, d):
         check(item, "Task changed. Review again.")
         launch(p, item, True)
         return {}
-    if action == "files":
-        return git(path, "ls-tree", "-r", "--name-only", p.base).splitlines()[:2000]
-    if action == "file":
-        check(
-            d["file"] in git(path, "ls-tree", "-r", "--name-only", p.base).splitlines(),
-            "Unknown file",
-        )
-        return git(path, "show", p.base + ":" + d["file"])[:16000]
     raise Error("Unknown action")
 
 
 def serve(args):
     global workspace, urls, origin
+    agents.activate()
     workspace = args.workspace.expanduser().resolve()
     try:
         urls = read_repo_urls(args.config)

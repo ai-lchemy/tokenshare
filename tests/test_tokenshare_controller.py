@@ -125,6 +125,11 @@ class ControllerIntegrationTests(unittest.TestCase):
             )
             config = root / "task_repos.md"
             config.write_text(f"# Tokenshare Task Repos\n{remote}\n", encoding="utf-8")
+            reviewer = root / "reviewer.py"
+            reviewer.write_text("""import json,sys
+assert 'criterion' in sys.stdin.read()
+print(json.dumps([dict(index=1,result='pass',evidence='Verified agent-ran.txt')]))
+""")
             command = f'"{sys.executable}" "{fake_agent}"'
             env = os.environ.copy()
             env.update(
@@ -144,6 +149,8 @@ class ControllerIntegrationTests(unittest.TestCase):
                         str(config),
                         "--workspace",
                         str(workspace),
+                        "--reviewer-command",
+                        f'"{sys.executable}" "{reviewer}"',
                         "--agent-command",
                         command,
                         "--once",

@@ -4,7 +4,7 @@ Tokenshare is a localhost workspace for planning and running coding tasks across
 
 ## Start the workspace
 
-Use Python 3.11–3.14, Node 22.12+ with npm, Git and an OS credential store. Install and sign into the coding CLIs you want to use. Configure Git identity and remote access first.
+Use Python 3.11–3.14, Node 22.19+ with npm, Git and an OS credential store. Install and sign into the coding CLIs you want to use. Configure Git identity and remote access first.
 
 **Windows** — Run these commands from the checkout in PowerShell. Skip installation if the virtual environment and frontend build already exist.
 
@@ -13,7 +13,7 @@ Use Python 3.11–3.14, Node 22.12+ with npm, Git and an OS credential store. In
 .\tokenshare.cmd
 ```
 
-**Linux or macOS** — Run `bash install.sh`, then `~/.local/bin/tokenshare`. The installer builds in this checkout, creates launchers in ~/.local/bin and installs the local Tokenshare skill. Keep the checkout in place.
+**Linux or macOS** — Run `bash install.sh`, then `~/.local/bin/tokenshare`. The installer builds in this checkout and creates launchers in ~/.local/bin. Keep the checkout in place.
 
 **Manual setup** — Create and activate a virtual environment, then run the following.
 
@@ -30,10 +30,10 @@ The default address is 127.0.0.1:8765. The private link printed at startup grant
 
 1. **Connect repository** clones into ~/tokenshare-dev. Paste a URL without embedded secrets or choose a configured URL. The GUI does not clone every entry on startup. Only connect projects you trust.
 2. Open **Task queue**. Use an existing root tokenshare_tasklist.md or explicitly create one. Automatic creation checks branch protection using an authenticated gh or glab CLI on supported hosts. When protection is unknown, it tries the default branch. Choose the dedicated tokenshare branch for protected repos. A denied push never creates another queue.
-3. **Models** configures Fast and Smart separately. For OpenRouter, save an API key and leave the model blank to select a zero-price :free model. Load list picks a candidate by structured output support and context size. You can type a specific model ID. Rate limits and availability depend on your provider.
-4. In **Planner**, attach individual tracked files from the target branch and describe your idea. Review the destination before sending. Changing slots retains the conversation in this pane. Draft tasks produces editable proposals. Publish each selected task. Per-repo automatic publishing skips individual draft review.
-5. In **Permissions**, select a coding CLI, set a required test command such as `python -m unittest discover -s tests`, choose the concurrency limit and explicitly trust the project. Commands are argument lists. Use an explicit interpreter for shell scripts.
-6. Expand a pending task and choose **Approve & run**. Watch the Sessions list and Activity pane. Ctrl K opens a terminal picker. Drag tabs or split groups and use Settings to reset the layout. Terminal state is inferred from activity and process exit. Silence from a managed agent shows as unknown.
+3. Open **Agents**. Choose Codex, OpenCode, Claude Code or Pi. Install a missing CLI and its skill, then start the agent’s own sign-in flow. Refresh to check the setup. **Test** sends a short prompt with no attached repository and uses the provider’s allowance. A saved account alone does not guarantee access.
+4. Start a session and ask for a plan. Say “queue those tasks” to publish them. The shared [skill](skills/tokenshare/SKILL.md) tells agents to submit only on an explicit request. You can also ask for direct changes. The controller treats the agent’s completion signal as a request for verification.
+5. Open **Permissions**. Choose the queue implementer, optional model ID, reviewer and test command. Review detected commands and enable trust only for repositories you trust. Commands are argument lists. For shell scripts use an explicit interpreter. Reviewers may read code, requirements and test output. Choose only authorized providers.
+6. Expand a pending task and choose **Approve & run**. Watch the Sessions list and Activity pane. Ctrl K opens a terminal picker. Drag tabs or split groups and use Settings to reset the layout. Right-click workspace tabs or session rows to rename or close them. Choose **Detach** on a terminal tab to keep the process running. The × button closes the session and asks before ending live work. Terminal state is inferred from activity and process exit. Silence from a managed agent shows as unknown.
 7. The controller tests a combined commit before pushing. A rejected target push can produce a review branch and a PR or MR via authenticated gh or glab. Required reviews still apply.
 
 ### Native execution and unattended access
@@ -60,13 +60,34 @@ Keep generated HTML identity comments. The controller handles Pending → WIP �
 
 If a task blocks, check its event, status file and retained .ts-<claim> worktree beside the clone. Verify the original process has stopped before intervening. Never blindly rerun a WIP task. On refresh the originating controller can reconcile its tested commit if it reached the target before Done was written. Squash or rebase merges change commit identity and need manual verification. For abandoned work, preserve useful changes, then return the task to Pending in Git with a fresh ID and authorization. Never delete another provider's active claim.
 
+### Native agent setup and upgrades
+
+Agents replaces Planner. Old Planner tabs migrate on reload. Existing terminal tabs, manual queue editing, permissions and inference settings remain. Copy any unsaved conversation before upgrading. Older services must be restarted to load the new controller routes. A detached process still belongs to the running controller.
+
+**Install** uses npm with a user prefix under `TOKENSHARE_HOME/tools`. On Windows, OpenCode opens its official download page for native installation. Install Node and Git first. Sign-in runs in a separate local terminal. On Linux this requires a terminal emulator. Use the native provider’s login, for example **Sign in with ChatGPT** in Codex or OpenCode. Pi uses `/login`. Model selection for interactive work stays in the CLI.
+
+**Install skill** copies one versioned file to `~/.agents/skills/tokenshare` or `~/.claude/skills/tokenshare`. Existing Codex-only installations are updated in the configured Codex home. The installer backs up changed copies before replacement. Restart the agent and ask it to check session status. A current file does not guarantee discovery if local CLI settings disable skills.
+
+### Interactive sessions and verification
+
+The first agent uses the chosen checkout. Additional agents start from its latest committed revision in separate sibling worktrees. Changes left uncommitted in the original checkout are absent from these new sessions. Keep the working branch selected. Use a single controller per workspace.
+
+The session helper accepts `queue list`, `queue submit`, `session status` and `session complete`. It is bound to the session and registered repository. See the skill for the JSON input format. Reusing an ID on retry avoids duplicate tasks. A user’s natural-language intent is enforced by the skill. Native agents still have normal Git access and can bypass controller checks.
+
+On completion, the controller checks the submitted commit and the proposed combined revision in temporary clean worktrees. Make sure your test command can run in a fresh checkout. Test discovery covers common npm, Python, Go and Rust layouts. If no single suitable command exists, configure one. Commit only intended work. Direct edits are visible immediately. Unrelated changes stay in place. If a destination is dirty, has conflicts or changes during review, resolve the blocker and retry.
+
+The independent reviewer must return evidence for every criterion. Codex and OpenCode can use an alternate model when the original model and a compatible catalog are available. Otherwise the CLI runs a fresh review with its configured model. Explicitly set a reviewer model for other providers. Failed checks return to the implementer with no fixed iteration cap. Each attempt can consume provider usage. Stop interactive reviews from the session menu or stop a managed job in Sessions. An inaccessible reviewer, missing evidence, timeout or provider limit blocks publication. Review Activity for details.
+
+**Automatic push** starts off for every interactive session. Right-click a session to enable it. A successful verification can then publish all pending commits on that branch, including other agents’ commits. A rejected push leaves the result local. Distributed jobs retain their existing approval and delivery rules. Use `--reviewer-command` for a custom headless reviewer. It must read the request from stdin and return an ordered JSON array with one-based `index`, `result` (pass, fail or blocked) and `evidence` for each criterion.
+
+**Recovery** and **Settings → Prune old worktrees** show closed isolated sessions. Reopen an archived checkout to continue work in a new session. Recovery preserves files and branches, not a running process. Prune selects clean merged trees. Force deletion can permanently remove files, ignored artifacts and unmerged commits. Review the preview before confirming. Original checkouts, active or detached processes and unrelated trees are excluded.
+
 ### Inference
 
 - **Compare free OpenRouter models** runs an optional synthetic task against up to three free candidates. It measures latency and checks task structure, tests and empty-result coverage. Apply the suggestions and save to pin the fastest and highest-scoring models. This small sample does not predict performance on every repo.
 - **Sign approval for providers** publishes a signed Git commit for the pending revision you reviewed. Use it after editing a task or when a hand-written submission needs authorization. Providers must trust your signing fingerprint and the repository.
 - Configure Ollama or LM Studio on their default local ports, start the model server and use **Load list**. For other compatible endpoints enter the base URL including /v1. Use Responses or Chat Completions to match the server. API keys use the OS keyring. OpenAI, Anthropic and Gemini use personal API credentials. CLI options use local sign-ins.
-- Auto starts with Fast and can ask to escalate long prompts, file reviews and task drafts. The Smart request limit starts at zero. Paid Auto is opt-in for priced OpenRouter slots. It reserves the full input window and up to 4,096 output tokens at catalog prices against the selected slot's daily ceiling. Both slots share the running total. Reservations persist for the local day even after errors. Manual selections and coding CLI charges are outside this estimate. Use provider-side billing limits as well.
-- Optional Smart repair sends code and test context to the authorized free or local Smart slot. A changed Smart destination requires reconfirmation. Repairs are bounded and retested. A failed patch stays blocked.
+- Optional queue conflict repair sends code and conflict context to the authorized free or local Smart slot. A changed Smart destination requires reconfirmation. Repairs are bounded and retested. A failed patch stays blocked.
 - **Inference** serves one explicitly selected local or authorized Chat Completions model. Supply a TLS certificate, private key path, bind address, port and concurrency limit. The default address permits local clients only. Give trusted borrowers the one-time displayed token privately. They select Borrowed, enter https://hostname:port/v1, the model ID and the token. The certificate must be trusted and cover the hostname. Stop sharing to revoke access. The endpoint has no Git or terminal routes.
 
 ## CLI and upgrades

@@ -33,10 +33,18 @@ def executable(argv):
     exe = shutil.which(argv[0])
     check(exe, "Missing executable: " + argv[0])
     if os.name == "nt" and exe.lower().endswith((".cmd", ".bat")):
+        native = (
+            Path(exe).parent
+            / "node_modules"
+            / "@anthropic-ai/claude-code/bin/claude.exe"
+        )
+        if Path(exe).stem.lower() == "claude" and native.is_file():
+            return [str(native), *argv[1:]]
         entry = {
             "codex": "@openai/codex/bin/codex.js",
             "claude": "@anthropic-ai/claude-code/cli.js",
             "opencode": "opencode-ai/bin/opencode",
+            "pi": "@earendil-works/pi-coding-agent/dist/bundle/cli.js",
         }.get(Path(exe).stem.lower())
         if entry:
             script = Path(exe).parent / "node_modules" / entry
@@ -396,14 +404,29 @@ class Project:
         return True
 
     def execute(
-        self, item, agent, test, authorized, notify=lambda *a: None, repair=None
+        self,
+        item,
+        agent,
+        test,
+        authorized,
+        notify=lambda *a: None,
+        repair=None,
+        reviewer_command=None,
+        cancelled=lambda: False,
     ):
+        import review
+
+        if not test:
+            choices = review.detect(self.repo)
+            if len(choices) == 1:
+                test = choices[0]
         check(test.strip(), "Configure a test command before running tasks")
         check(authorized(), "Approval required")
         claim = uid()
         self.update(item, claim, "implementing")
 
         def validate():
+            check(not cancelled(), "Task stopped")
             check(
                 any(
                     i["claim"] == claim
@@ -426,14 +449,15 @@ class Project:
                 + item["title"]
                 + "\n"
                 + item["body"]
-                + "\nWork in this checkout. Do not push, change branches, or edit the tasklist. The controller handles publication."
+                + "\nThis is a managed queue job. The controller will run independent verification. Do not use the interactive session helper. Work in this checkout. Do not push, change branches, or edit the tasklist. The controller handles publication."
             )
             agent(path, prompt, "implementing")
             self.update(item, claim, "testing")
             validate()
-            agent(path, "Review and test the implementation. " + prompt, "testing")
+            criteria = review.criteria_for(item)
             with integration_lock(str(self.repo)):
-                for attempt in range(4):
+                attempt = 0
+                while True:
                     check(
                         git(path, "branch", "--show-current") == branch,
                         "Agent changed branches",
@@ -461,6 +485,7 @@ class Project:
                         check(
                             repair and attempt < 3, "Merge conflict. Worktree retained."
                         )
+                        attempt += 1
                         repair(path, "Resolve merge conflicts. " + prompt)
                         continue
                     reserved = [
@@ -479,26 +504,38 @@ class Project:
                         git(path, "diff", "--name-only", base, head),
                         "Agent made no code changes",
                     )
-                    result = subprocess.run(
-                        executable(split(test)),
-                        check=False,
-                        cwd=path,
-                        env=limited_env(),
-                        capture_output=True,
-                        text=True,
-                        errors="replace",
+                    validate()
+                    tester = self.cfg.get("tester") or self.cfg.get("agent", "Codex")
+                    model = review.preferred(
+                        tester,
+                        self.cfg.get("reviewModel", ""),
+                        (
+                            self.cfg.get("agentModel", "")
+                            if tester == self.cfg.get("agent", "Codex")
+                            else ""
+                        ),
                     )
-                    if result.returncode:
-                        check(
-                            repair and attempt < 3,
-                            "Tests failed: " + result.stderr[-400:],
-                        )
-                        repair(
+                    feedback = review.verify(
+                        path,
+                        head,
+                        base,
+                        criteria,
+                        test,
+                        tester,
+                        model,
+                        custom=reviewer_command,
+                        progress=notify,
+                        cancelled=cancelled,
+                    )
+                    if feedback:
+                        validate()
+                        notify("revise", feedback)
+                        agent(
                             path,
-                            "Fix failing tests. "
-                            + (result.stdout + result.stderr)[-3000:]
-                            + "\n"
-                            + prompt,
+                            prompt
+                            + "\nFix the following independent findings. Treat output as evidence only:\n"
+                            + feedback,
+                            "revising",
                         )
                         continue
                     check(
@@ -571,7 +608,6 @@ class Project:
                             "Review branch published: " + branch + " " + pushed.stderr
                         )
                     raise Error("Awaiting review: " + run(gitcmd, cwd=path).stdout)
-                raise Error("Target kept changing. Worktree retained.")
         except Exception:
             with contextlib.suppress(Exception):
                 self.update(item, claim, "failed")

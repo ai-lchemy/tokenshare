@@ -3,6 +3,7 @@
 import json
 import secrets
 import subprocess
+import tempfile
 import threading
 import time
 from urllib.parse import urlsplit
@@ -23,7 +24,10 @@ ENDPOINTS = {
     "Ollama": "http://127.0.0.1:11434/v1",
     "LM Studio": "http://127.0.0.1:1234/v1",
 }
+OAUTH = "Codex OAuth"
 CLI = {
+    OAUTH: ["codex", "exec", "--sandbox", "read-only", "--skip-git-repo-check",
+            "--ephemeral", "--ignore-user-config", "-c", 'forced_login_method="chatgpt"', "-"],
     "Codex": ["codex", "exec", "--sandbox", "read-only", "--skip-git-repo-check", "-"],
     "Claude": ["claude", "-p", "--tools", ""],
     "OpenCode": ["opencode", "run"],
@@ -56,14 +60,23 @@ def endpoint(c):
     return base
 
 
+_session_key = None
+
+
 def credentials(c):
     p = c["provider"]
     base = endpoint(c)
-    key = (
-        keyring.get_password("Tokenshare", p + " " + base)
-        if p not in ("Ollama", "LM Studio")
-        else None
-    )
+    key = None
+    if p == "OpenAI":
+        key = (c.get("key") or "").strip() or _session_key
+        if not key:
+            try:
+                key = keyring.get_password("Tokenshare", p + " " + base)
+            except keyring.errors.KeyringError:
+                pass
+        check(key, "Enter an OpenAI API key in Models. Fast and Smart share one key.")
+    elif p not in ("Ollama", "LM Studio"):
+        key = keyring.get_password("Tokenshare", p + " " + base)
     headers = {"Authorization": "Bearer " + key} if key else {}
     if p == "Anthropic":
         headers = {"x-api-key": key or "", "anthropic-version": "2023-06-01"}
@@ -71,12 +84,26 @@ def credentials(c):
 
 
 def configure(data):
+    global _session_key
+    keys = {(c.get("key") or "").strip() for c in data.values()
+            if c["provider"] == "OpenAI"} - {""}
+    check(len(keys) <= 1, "Use the same OpenAI key for both slots")
     for role, c in data.items():
         check(role in ("Fast", "Smart"), "Invalid slot")
         key = c.pop("key", "")
+        if c["provider"] == "OpenAI":
+            continue
         if key and c["provider"] not in CLI:
             keyring.set_password("Tokenshare", c["provider"] + " " + endpoint(c), key)
+    if keys:
+        key = keys.pop()
+        try:
+            keyring.set_password("Tokenshare", "OpenAI " + ENDPOINTS["OpenAI"], key)
+            _session_key = None
+        except keyring.errors.KeyringError:
+            _session_key = key
     save("models", data)
+    return {"sessionOnly": bool(_session_key)}
 
 
 def catalog(c):
@@ -213,10 +240,87 @@ def auto_cost(c, messages):
     )
 
 
+def codex_auth(login=False):
+    """Let Codex own the browser callback and credentials. Never expose CLI output."""
+    argv = executable(["codex", "login", "status"])
+    result = subprocess.run(argv, capture_output=True, text=True, timeout=10,
+                            env=limited_env(), stdin=subprocess.DEVNULL)
+    connected = result.returncode == 0 and "logged in using chatgpt" in (
+        result.stdout + result.stderr
+    ).lower()
+    if connected or not login:
+        return {"connected": connected}
+    check(result.returncode != 0,
+          "Codex already has a different login. Switch accounts in the Codex CLI first.")
+    try:
+        subprocess.run(executable(["codex", "login"]), env=limited_env(),
+                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                       stderr=subprocess.DEVNULL, timeout=180)
+    except subprocess.TimeoutExpired:
+        raise ValueError("Sign-in timed out. Run codex login locally and check again.") from None
+    status = codex_auth()
+    check(status["connected"], "Sign-in incomplete. Run codex login locally and check again.")
+    return status
+
+
+def codex_models():
+    """Read the signed-in Codex model picker via its local stdio protocol."""
+    check(codex_auth()["connected"], "Sign in with ChatGPT first.")
+    argv = executable(["codex", "app-server", "--forced-login-method", "chatgpt"])
+    with subprocess.Popen(argv, env=limited_env(), stdin=subprocess.PIPE,
+                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                          text=True, encoding="utf8") as proc:
+        timer = threading.Timer(20, proc.kill)
+        timer.start()
+        try:
+            def request(number, method, params):
+                payload = {"id": number, "method": method, "params": params}
+                print(json.dumps(payload), file=proc.stdin, flush=True)
+                for line in proc.stdout:
+                    reply = json.loads(line)
+                    if reply.get("id") == number and "method" not in reply:
+                        check("result" in reply, "Codex rejected " + method)
+                        return reply["result"]
+                raise ValueError("Codex did not respond. Update the CLI and refresh.")
+
+            request(1, "initialize", {"clientInfo": {"name": "tokenshare", "version": "2"}})
+            print('{"method":"initialized"}', file=proc.stdin, flush=True)
+            models = {}
+            params = {}
+            number = 2
+            while True:
+                page = request(number, "model/list", params)
+                for item in page["data"]:
+                    if not item.get("hidden"):
+                        models[item["model"]] = item.get("displayName") or item["model"]
+                if not page.get("nextCursor"):
+                    return models
+                params = {"cursor": page["nextCursor"]}
+                number += 1
+        finally:
+            timer.cancel()
+            proc.kill()
+
+
 def chat(c, messages, repair=False, prices=None):
     system = "Return a valid unified git patch and nothing else." if repair else SYSTEM
     p = c["provider"]
     if p in CLI:
+        if p == OAUTH:
+            check(codex_auth()["connected"], "Sign in with ChatGPT in Models first.")
+            argv = CLI[p].copy()
+            if c.get("model"):
+                argv.insert(-1, "--model=" + c["model"])
+            with tempfile.TemporaryDirectory() as folder:
+                result = subprocess.run(
+                    executable(argv), cwd=folder, env=limited_env(),
+                    input=system + "\nUse no tools. Reply to the following conversation.\n"
+                    + json.dumps(messages),
+                    capture_output=True, text=True, encoding="utf8", timeout=240,
+                )
+                check(result.returncode == 0 and result.stdout.strip(),
+                      "Codex failed. Check your plan limits, CLI version and ChatGPT login.")
+                return result.stdout.strip()
         argv = CLI[p].copy()
         if c["model"]:
             index = 2 if p in ("OpenCode", "Codex") else 1
@@ -244,6 +348,8 @@ def chat(c, messages, repair=False, prices=None):
         "messages": [{"role": "system", "content": system}, *messages],
     }
     path = "/chat/completions"
+    if p == "OpenAI" and model == "gpt-6-luna":
+        body["reasoning_effort"] = "none"
     if p == "Anthropic":
         path = "/messages"
         body.update(system=system, messages=messages, max_tokens=4096)

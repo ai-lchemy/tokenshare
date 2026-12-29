@@ -6,7 +6,7 @@ import React, {
   useRef as ref,
 } from "react";
 import { createRoot } from "react-dom/client";
-import { DockviewReact } from "dockview";
+import { DockviewReact, DockviewDefaultTab } from "dockview";
 import { Terminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import {
@@ -19,17 +19,16 @@ import {
   Command,
   TerminalSquare,
   Activity,
-  ArrowUp,
+  Bot,
+  Archive,
   ArrowUpRight,
   RefreshCw,
   GitBranch,
   Check,
   Server,
   PanelLeft,
-  Paperclip,
   Columns2,
   Play,
-  Square,
   ListTodo,
   Waypoints,
   Sparkles,
@@ -50,6 +49,7 @@ import "@xterm/xterm/css/xterm.css";
 import "./style.css";
 const themes = ["Obsidian", "Midnight", "Matrix", "Ember", "Porcelain"];
 const store = localStorage;
+const showModels = location.search === "?models";
 if (location.hash) {
   sessionStorage.token = location.hash.slice(1);
   history.replaceState({}, "", location.pathname);
@@ -90,13 +90,29 @@ async function call(
 window.onunhandledrejection = (e) => toast(e.reason.message);
 const uuid = () => crypto.randomUUID().replaceAll("-", "");
 const name = (s: string) => s?.split(/[\\/]/).pop() || "Local workspace";
+function Tab(props) {
+  const { menuFor, closeTab } = use();
+  return (
+    <DockviewDefaultTab
+      {...props}
+      onContextMenu={(e) => menuFor(e, props.api.id)}
+      closeActionOverride={() => closeTab(props.api.id)}
+    />
+  );
+}
+
 function panel(id: string, title: string, component = id, position?: any) {
   const found = dock.getPanel(id);
   if (found) {
     found.api.setActive();
     return found;
   }
-  return dock.addPanel({ id, title, component, position });
+  return dock.addPanel({
+    id,
+    title: store["title:" + id] || title,
+    component,
+    position,
+  });
 }
 function initial() {
   dock.clear();
@@ -110,10 +126,10 @@ function initial() {
     referencePanel: "home",
     direction: "below",
   }).api.setSize({ height: 168 });
-  panel("chat", "Planner", "chat", {
+  panel("agents", "Agents", "agents", {
     referencePanel: "home",
-    direction: "right",
-  }).api.setSize({ width: 360 });
+    direction: "within",
+  });
 }
 function App() {
   const [data, set] = state<any>({
@@ -125,7 +141,7 @@ function App() {
       configured: [],
     }),
     [path, select] = state(store.path || ""),
-    [modal, open] = state(""),
+    [modal, open] = state(showModels ? "Models" : ""),
     [queue, Q] = state<any>({ tasks: [] }),
     [msg, M] = state(""),
     [theme, T] = state(store.theme || themes[0]),
@@ -133,6 +149,7 @@ function App() {
     [online, O] = state(false),
     [url, U] = state(""),
     [busy, B] = state(false);
+  const lastController = ref(false);
   const last = ref(""),
     timer = ref<any>(null);
   toast = (s) => {
@@ -143,7 +160,20 @@ function App() {
   const refresh = () =>
     call("state")
       .then((d) => {
+        d.sessions = d.sessions.filter((s) => !store["closed:" + s.id]);
         set(d);
+        // A controller restart invalidates the old terminal IDs, but live tabs
+        // should survive ordinary refreshes and the Planner layout migration.
+        if (dock && !lastController.current) {
+          lastController.current = true;
+          for (const p of [...dock.panels]) {
+            if (
+              p.api.component === "term" &&
+              !d.sessions.some((s) => s.id === p.id)
+            )
+              p.api.close();
+          }
+        }
         O(true);
         if (path && !d.repos.includes(path)) select("");
       })
@@ -199,12 +229,101 @@ function App() {
     );
   }
   async function shell(shell: string) {
+    if (path && ["Codex", "OpenCode", "Claude", "Pi"].includes(shell)) {
+      const row = await call("agent-info", { agent: shell });
+      if (
+        row.skill !== "Current" &&
+        confirm(
+          "Install the latest Tokenshare skill for " +
+            shell +
+            "? This enables queue submissions and review. Existing edits will be backed up.",
+        )
+      )
+        await call("setup", { agent: shell, step: "skill" });
+    }
     const s = await call("shell", { path, shell });
+    if (s.warning) toast(s.warning);
     open("");
     attach(s);
     refresh();
   }
+  const [menu, showMenu] = state<any>(null);
+  function menuFor(e, id) {
+    e.preventDefault();
+    showMenu({
+      id,
+      x: Math.max(0, Math.min(e.clientX, innerWidth - 184)),
+      y: Math.max(0, Math.min(e.clientY, innerHeight - 220)),
+    });
+  }
+  effect(() => {
+    if (!menu) return;
+    function dismiss(e) {
+      if (
+        e.type === "keydown"
+          ? e.key === "Escape"
+          : !e.target.closest?.(".tab-menu")
+      )
+        showMenu(null);
+    }
+    window.addEventListener("pointerdown", dismiss, true);
+    window.addEventListener("keydown", dismiss);
+    return () => {
+      window.removeEventListener("pointerdown", dismiss, true);
+      window.removeEventListener("keydown", dismiss);
+    };
+  }, [menu]);
+  const sessionFor = (id) => data.sessions.find((s) => s.id === id);
+  function rename(id) {
+    showMenu(null);
+    const api = dock.getPanel(id)?.api;
+    const title = prompt(
+      "Rename tab",
+      store["title:" + id] || api?.title || sessionFor(id)?.name,
+    )?.trim();
+    if (!title) return;
+    store["title:" + id] = title;
+    api?.setTitle(title);
+    store.layout = JSON.stringify(dock.toJSON());
+  }
+  async function closeTab(id) {
+    showMenu(null);
+    const s = sessionFor(id);
+    if (s) {
+      if (
+        s.state !== "stopped" &&
+        !confirm(
+          "End " +
+            (store["title:" + id] || s.name) +
+            " and close its session? Running work will be interrupted.",
+        )
+      )
+        return;
+      if (data.canCloseSessions) {
+        await call("close-session", { id });
+      } else {
+        // Controllers started before this build still own their live terminals.
+        if (s.state !== "stopped") {
+          await call("stop", { id });
+          const latest = await call("state");
+          if (
+            latest.sessions.some(
+              (item) => item.id === id && item.state !== "stopped",
+            )
+          )
+            throw Error("Session is still stopping. Try closing again.");
+        }
+        store["closed:" + id] = "1";
+      }
+      delete store["title:" + id];
+      refresh();
+    }
+    dock.getPanel(id)?.api.close();
+    store.layout = JSON.stringify(dock.toJSON());
+  }
   const ctx = {
+    menuFor,
+    closeTab,
     data,
     path,
     queue,
@@ -219,6 +338,69 @@ function App() {
   return (
     <C.Provider value={ctx}>
       <main>
+        {menu && (
+          <div
+            className="tab-menu"
+            role="group"
+            aria-label="Tab actions"
+            style={{ left: menu.x, top: menu.y }}
+          >
+            <button autoFocus onClick={() => rename(menu.id)}>
+              Rename
+            </button>
+            {sessionFor(menu.id) && dock.getPanel(menu.id) && (
+              <button
+                onClick={() => {
+                  dock.getPanel(menu.id)?.api.close();
+                  showMenu(null);
+                }}
+              >
+                Detach
+              </button>
+            )}
+            {sessionFor(menu.id)?.agent &&
+              sessionFor(menu.id).state !== "stopped" && (
+                <>
+                  <button
+                    role="menuitemcheckbox"
+                    aria-checked={sessionFor(menu.id).push}
+                    title="Push all committed changes on this branch after a verified merge"
+                    onClick={async () => {
+                      const enabled = !sessionFor(menu.id).push;
+                      if (
+                        enabled &&
+                        !confirm(
+                          "Automatically push all pending commits on " +
+                            sessionFor(menu.id).target +
+                            " after this session passes review? This includes commits from other sessions.",
+                        )
+                      )
+                        return;
+                      showMenu(null);
+                      await call("auto-push", { id: menu.id, enabled });
+                      refresh();
+                    }}
+                  >
+                    {sessionFor(menu.id).push ? "✓ " : ""}Automatic push
+                  </button>
+                  {sessionFor(menu.id).checking && (
+                    <button
+                      onClick={async () => {
+                        showMenu(null);
+                        await call("cancel-review", { id: menu.id });
+                        refresh();
+                      }}
+                    >
+                      Stop review
+                    </button>
+                  )}
+                </>
+              )}
+            <button onClick={() => closeTab(menu.id)}>
+              {sessionFor(menu.id) ? "Close session" : "Close tab"}
+            </button>
+          </div>
+        )}
         <header>
           <button onClick={() => S(!side)} title="Toggle sidebar">
             <PanelLeft />
@@ -252,12 +434,16 @@ function App() {
               {[
                 ["home", "Overview", Boxes],
                 ["queue", "Task queue", ListTodo],
-                ["chat", "Planner", Sparkles],
+                ["agents", "Agents", Sparkles],
                 ["log", "Activity", Activity],
               ].map(([id, t, I]: any) => (
-                <button key={id} onClick={() => panel(id, t)}>
+                <button
+                  key={id}
+                  onContextMenu={(e) => menuFor(e, id)}
+                  onClick={() => panel(id, t)}
+                >
                   <I />
-                  {t}
+                  <span className="truncate">{store["title:" + id] || t}</span>
                   {id === "queue" && (
                     <small>
                       {queue.tasks.filter((i) => i.state === "Pending").length}
@@ -299,13 +485,49 @@ function App() {
                 </button>
               </label>
               {data.sessions.map((s) => (
-                <button
+                <div
+                  className="session-row"
                   key={s.id}
-                  title={s.state + " · " + s.path}
-                  onClick={() => attach(s)}
+                  onContextMenu={(e) => menuFor(e, s.id)}
                 >
-                  <em className={s.state} />
-                  {s.name}
+                  <button
+                    title={[s.state, s.path, s.warning, s.review?.stage]
+                      .filter(Boolean)
+                      .join(" · ")}
+                    onClick={() => attach(s)}
+                  >
+                    <em className={s.state} />
+                    <span className="truncate">
+                      {store["title:" + s.id] || s.name}
+                      {s.agent && (
+                        <span className="session-note">
+                          {s.push ? "↑ " : ""}
+                          {s.review?.stage ||
+                            (s.isolated ? "Worktree" : "Original checkout")}
+                        </span>
+                      )}
+                    </span>
+                  </button>
+                  <button
+                    title="Close session"
+                    aria-label={"Close " + (store["title:" + s.id] || s.name)}
+                    onClick={() => closeTab(s.id)}
+                  >
+                    <X />
+                  </button>
+                </div>
+              ))}
+              {data.workers?.map((w) => (
+                <button
+                  key={w.id}
+                  title={w.title}
+                  onClick={async () => {
+                    if (confirm("Stop this queue job and retain its worktree?"))
+                      await call("stop-worker", w);
+                  }}
+                >
+                  <X />
+                  Stop <span className="truncate">{w.title}</span>
                 </button>
               ))}
               {!data.sessions.length && (
@@ -325,13 +547,28 @@ function App() {
           <div className="dock">
             <DockviewReact
               className="dockview-theme-dark"
+              defaultTabComponent={Tab}
               components={components}
               rightHeaderActionsComponent={Actions}
               onReady={(e) => {
                 dock = e.api;
                 try {
                   if (!store.layout) throw Error();
-                  dock.fromJSON(JSON.parse(store.layout));
+                  const layout = JSON.parse(store.layout);
+                  dock.fromJSON(layout);
+                  const legacy = dock.getPanel("chat");
+                  if (legacy) {
+                    legacy.api.close();
+                    panel(
+                      "agents",
+                      "Agents",
+                      "agents",
+                      dock.getPanel("home")
+                        ? { referencePanel: "home", direction: "within" }
+                        : undefined,
+                    );
+                    store.layout = JSON.stringify(dock.toJSON());
+                  }
                 } catch {
                   initial();
                 }
@@ -412,27 +649,29 @@ function App() {
                   Start an interactive session in{" "}
                   {path || "the Tokenshare directory"}.
                 </p>
-                {["PowerShell", "Bash", "Codex", "Claude", "OpenCode"].map(
-                  (k) => (
-                    <button
-                      className="option"
-                      key={k}
-                      disabled={!data.shells.includes(k)}
-                      onClick={() => shell(k)}
-                    >
-                      <TerminalSquare />
-                      {k}
-                      <i />
-                      {data.shells.includes(k) ? (
-                        <ArrowUpRight />
-                      ) : (
-                        "Unavailable"
-                      )}
-                    </button>
-                  ),
-                )}
+                {[
+                  "PowerShell",
+                  "Bash",
+                  "Codex",
+                  "Claude",
+                  "OpenCode",
+                  "Pi",
+                ].map((k) => (
+                  <button
+                    className="option"
+                    key={k}
+                    disabled={!data.shells.includes(k)}
+                    onClick={() => shell(k)}
+                  >
+                    <TerminalSquare />
+                    {k}
+                    <i />
+                    {data.shells.includes(k) ? <ArrowUpRight /> : "Unavailable"}
+                  </button>
+                ))}
               </>
             )}
+            {modal === "Prune old worktrees" && <Worktrees />}
             {modal === "Settings" && (
               <>
                 {[
@@ -441,6 +680,7 @@ function App() {
                   "Models",
                   "Inference",
                   "Appearance",
+                  "Prune old worktrees",
                 ].map((m) => (
                   <button key={m} className="option" onClick={() => open(m)}>
                     {m}
@@ -488,7 +728,9 @@ function App() {
                   Connect a repository first
                 </button>
               ))}
-            {modal === "Models" && <Models />}
+            {modal === "Models" && data.models.Fast && data.models.Smart && (
+              <Models />
+            )}
             {modal === "Inference" && <Relay />}
           </section>
         </div>
@@ -544,6 +786,7 @@ function Home() {
             path ? "View task queue" : "Connect repository",
             path ? "Queue" : "Repositories",
           ],
+          [Bot, "Open agents", "Agents"],
           [TerminalSquare, "Open terminal", "Terminal"],
           [SlidersHorizontal, "Configure models", "Models"],
         ].map(([Icon, t, k]: any) => (
@@ -551,7 +794,11 @@ function Home() {
             className="option"
             key={t}
             onClick={() =>
-              k === "Queue" ? panel("queue", "Task queue") : open(k)
+              k === "Queue"
+                ? panel("queue", "Task queue")
+                : k === "Agents"
+                  ? panel("agents", "Agents")
+                  : open(k)
             }
           >
             <Icon />
@@ -643,15 +890,6 @@ function Term({ api }) {
   if (!s) return <p>Session unavailable. Open a new terminal.</p>;
   return (
     <div className="stack">
-      <div className="row tools">
-        <em className={s.state} />
-        {s.state}
-        <i />
-        <button onClick={() => call("stop", { id: s.id })}>
-          <Square />
-          Stop
-        </button>
-      </div>
       <div className="term" ref={el} />
     </div>
   );
@@ -840,7 +1078,12 @@ function Permissions() {
     [v, V] = state<any>(null);
   effect(() => {
     call("preferences", { path }).then((d) =>
-      V({ agent: "Codex", limit: 1, ...d }),
+      V({
+        agent: "Codex",
+        limit: 1,
+        ...d,
+        test: d.test || (d.detected?.length === 1 ? d.detected[0] : ""),
+      }),
     );
   }, [path]);
   if (!v) return null;
@@ -860,8 +1103,27 @@ function Permissions() {
       </p>
       {f("trusted", "Trust project for native runs", null, "check")}
       {f("branch", "Queue branch · blank for automatic")}
-      {f("agent", "Coding agent", ["Codex", "Claude", "OpenCode"])}
+      {f("agent", "Coding agent", ["Codex", "Claude", "OpenCode", "Pi"])}
+      {f("agentModel", "Queue model ID (optional)")}
       {f("test", "Test command")}
+      {v.detected?.map((cmd) => (
+        <button type="button" key={cmd} onClick={() => V({ ...v, test: cmd })}>
+          Detected · {cmd}
+        </button>
+      ))}
+      {f("tester", "Independent tester", [
+        "",
+        "Codex",
+        "Claude",
+        "OpenCode",
+        "Pi",
+      ])}
+      {f("reviewModel", "Reviewer model ID (optional)")}
+      <p>
+        Leave the tester blank to use a fresh session of the implementing agent.
+        Choose only providers authorized to read this repository. Review repeats
+        until it passes, you stop it or usage runs out.
+      </p>
       {f("limit", "Parallel agents · 1–16", null, "number")}
       {f(
         "members",
@@ -870,7 +1132,6 @@ function Permissions() {
         "area",
       )}
       {f("monitor", "Run verified submissions unattended", null, "check")}
-      {f("auto", "Automatically publish planner drafts", null, "check")}
       {f(
         "repair",
         "Allow automatic Smart repairs with code context · free/local only",
@@ -896,7 +1157,72 @@ function Permissions() {
     </form>
   );
 }
+function CodexLogin({ slots, choose, update }) {
+  const [status, setStatus] = state("Checking Codex…");
+  const [busy, setBusy] = state(false);
+  const [connected, setConnected] = state(false);
+  async function checkLogin(login = false) {
+    setBusy(true);
+    update({});
+    if (login)
+      setStatus("Complete sign-in in the browser on the controller computer.");
+    try {
+      const result = await call(login ? "codex-login" : "codex-status");
+      setConnected(result.connected);
+      setStatus(
+        result.connected
+          ? "Connected with ChatGPT"
+          : "ChatGPT sign-in required",
+      );
+      if (result.connected) {
+        const models = await call("codex-models");
+        update(models);
+        setStatus(
+          "Connected with ChatGPT · " + Object.keys(models).length + " models",
+        );
+      }
+    } catch (error) {
+      setStatus(String(error));
+    } finally {
+      setBusy(false);
+    }
+  }
+  effect(() => {
+    void checkLogin();
+  }, []);
+  return (
+    <div className="oauth">
+      <h3>ChatGPT · Codex OAuth</h3>
+      <p>
+        Use your plan’s Codex allowance without an API key. Choose a slot below,
+        then select its model and save.
+      </p>
+      <p role="status">{status}</p>
+      {!connected && (
+        <button type="button" disabled={busy} onClick={() => checkLogin(true)}>
+          Sign in with ChatGPT
+        </button>
+      )}
+      <button type="button" disabled={busy} onClick={() => checkLogin()}>
+        {connected ? "Refresh models" : "Check login"}
+      </button>
+      {["Fast", "Smart"].map((k) => (
+        <button
+          type="button"
+          key={k}
+          disabled={slots[k].provider === "Codex OAuth"}
+          onClick={() => choose(k)}
+        >
+          {slots[k].provider === "Codex OAuth"
+            ? k + " selected"
+            : "Use for " + k}
+        </button>
+      ))}
+    </div>
+  );
+}
 function Models() {
+  const [models, update] = state<Record<string, string>>({});
   const [ranking, rank] = state<any[]>([]);
   const [testing, testingNow] = state(false);
   const { data, refresh, open } = use(),
@@ -906,14 +1232,26 @@ function Models() {
     <form
       onSubmit={async (e) => {
         e.preventDefault();
-        await call("models", structuredClone(v));
+        const result = await call("models", structuredClone(v));
+        if (result.sessionOnly)
+          toast(
+            "Keyring unavailable. OpenAI key kept only until the controller stops.",
+          );
         refresh();
         open("");
       }}
     >
+      <CodexLogin
+        slots={v}
+        update={update}
+        choose={(k) =>
+          V({ ...v, [k]: { provider: "Codex OAuth", url: "", model: "" } })
+        }
+      />
       <p>
-        API keys are stored in the OS keyring. Save a key before loading its
-        model list. CLI options use existing sign-ins.
+        OpenAI slots share one key. If the OS keyring is unavailable, the OpenAI
+        key lasts until the controller stops. Save other providers’ keys before
+        loading their lists. CLI options use existing sign-ins.
       </p>
       <button
         type="button"
@@ -977,6 +1315,7 @@ function Models() {
           <div key={k}>
             <h3>{k}</h3>
             <select
+              aria-label={k + " provider"}
               value={c.provider}
               onChange={(e) =>
                 set({ provider: e.target.value, url: "", model: "" })
@@ -992,6 +1331,7 @@ function Models() {
                 "Chat Completions",
                 "Responses",
                 "Borrowed",
+                "Codex OAuth",
                 "Codex",
                 "Claude",
                 "OpenCode",
@@ -999,59 +1339,105 @@ function Models() {
                 <option key={x}>{x}</option>
               ))}
             </select>
-            {c.provider === "Ollama" && (
-              <p>
-                Start Ollama on port 11434. In a terminal run{" "}
-                <code>ollama pull &lt;model&gt;</code> with your chosen model,
-                then load the list.
-              </p>
+            {c.provider === "Codex OAuth" ? (
+              <label>
+                {k} · ChatGPT model
+                <select
+                  aria-label={k + " ChatGPT model"}
+                  value={c.model}
+                  onChange={(e) => set({ ...c, model: e.target.value })}
+                >
+                  <option value="">Codex default</option>
+                  {c.model && !models[c.model] && (
+                    <option value={c.model}>
+                      {c.model} (saved, not listed)
+                    </option>
+                  )}
+                  {Object.entries(models).map(([id, label]) => (
+                    <option key={id} value={id}>
+                      {label}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            ) : (
+              <>
+                {c.provider === "Ollama" && (
+                  <p>
+                    Start Ollama on port 11434. In a terminal run{" "}
+                    <code>ollama pull &lt;model&gt;</code> with your chosen
+                    model, then load the list.
+                  </p>
+                )}
+                {c.provider === "LM Studio" && (
+                  <p>
+                    Load a model in LM Studio, start the local server on port
+                    1234, then load the list.
+                  </p>
+                )}
+                {["Chat Completions", "Responses", "Borrowed"].includes(
+                  c.provider,
+                ) && f("url", "API base URL including /v1")}
+                {![
+                  "Codex",
+                  "Claude",
+                  "OpenCode",
+                  "Ollama",
+                  "LM Studio",
+                ].includes(c.provider) &&
+                  f(
+                    "key",
+                    "API key · leave blank to keep existing",
+                    null,
+                    "password",
+                  )}
+                <div className="row">
+                  <input
+                    list={k}
+                    value={c.model}
+                    onChange={(e) => set({ ...c, model: e.target.value })}
+                    placeholder={
+                      c.provider === "OpenRouter"
+                        ? "Automatic · free models"
+                        : "Model ID"
+                    }
+                  />
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      const l = await call(
+                        "catalog",
+                        c.provider === "OpenAI"
+                          ? {
+                              ...c,
+                              key:
+                                c.key ||
+                                [v.Fast, v.Smart].find(
+                                  (x) => x.provider === "OpenAI" && x.key,
+                                )?.key,
+                            }
+                          : c,
+                      );
+                      L({ ...lists, [k]: l });
+                      if (c.provider === "OpenAI")
+                        toast(
+                          l.length +
+                            " models loaded. Enter or select a chat model.",
+                        );
+                      else if (l.length) set({ ...c, model: l[0] });
+                      else toast("Enter a model manually");
+                    }}
+                  >
+                    Load list
+                  </button>
+                </div>
+                <datalist id={k}>
+                  {lists[k]?.map((id) => (
+                    <option key={id}>{id}</option>
+                  ))}
+                </datalist>
+              </>
             )}
-            {c.provider === "LM Studio" && (
-              <p>
-                Load a model in LM Studio, start the local server on port 1234,
-                then load the list.
-              </p>
-            )}
-            {["Chat Completions", "Responses", "Borrowed"].includes(
-              c.provider,
-            ) && f("url", "API base URL including /v1")}
-            {!["Codex", "Claude", "OpenCode", "Ollama", "LM Studio"].includes(
-              c.provider,
-            ) &&
-              f(
-                "key",
-                "API key · leave blank to keep existing",
-                null,
-                "password",
-              )}
-            <div className="row">
-              <input
-                list={k}
-                value={c.model}
-                onChange={(e) => set({ ...c, model: e.target.value })}
-                placeholder={
-                  c.provider === "OpenRouter"
-                    ? "Automatic · free models"
-                    : "Model ID"
-                }
-              />
-              <button
-                type="button"
-                onClick={async () => {
-                  const l = await call("catalog", c);
-                  L({ ...lists, [k]: l });
-                  if (l.length) set({ ...c, model: l[0] });
-                  else toast("Enter a model manually");
-                }}
-              >
-                Load list
-              </button>
-            </div>
-            <datalist id={k}>
-              {lists[k]?.map((id) => (
-                <option key={id}>{id}</option>
-              ))}
-            </datalist>
             {c.provider === "OpenRouter" && (
               <>
                 {f(
@@ -1110,246 +1496,339 @@ function Relay() {
     </form>
   );
 }
-function Planner() {
-  const { path } = use();
-  return <Chat key={path} />;
-}
-function Chat() {
-  const { data, path, open, load } = use(),
-    [role, R] = state("Fast"),
-    [input, I] = state(""),
-    [history, H] = state<any[]>([]),
-    [drafts, D] = state<any[]>([]),
-    [busy, B] = state(false),
-    [files, F] = state<string[]>([]),
-    [attached, A] = state(""),
-    [last, L] = state(""),
-    [cap, Cap] = state(0),
-    [used, Used] = state(0),
-    [partial, Partial] = state("");
-  const end = ref<HTMLDivElement>(null);
-  effect(() => {
-    end.current?.scrollIntoView();
-  }, [history, busy]);
-  async function ask(draft = false) {
-    if (!input.trim() && !draft) return;
+const displayAgent = (id: string) => (id === "Claude" ? "Claude Code" : id);
+function Agents() {
+  const { data, path, open, shell, attach } = use();
+  const [rows, setRows] = state<any[]>([]),
+    [busy, setBusy] = state(""),
+    [note, setNote] = state("");
+  async function update(agent = "", step = "") {
     if (
-      draft &&
-      path &&
-      (await call("preferences", { path })).auto &&
+      step === "install" &&
       !confirm(
-        "Automatic publishing is enabled. Generate and publish these tasks to " +
-          name(path) +
-          "?",
+        "Install " +
+          displayAgent(agent) +
+          " on this computer using its official package?",
       )
     )
       return;
-    let choice = role === "Auto" ? "Fast" : role;
     if (
-      role === "Auto" &&
-      used < cap &&
-      (input.length > 500 || draft || attached) &&
-      confirm("Use one Smart request for this task?")
-    )
-      choice = "Smart";
-    const c = data.models[choice],
-      dest = JSON.stringify(c);
-    if (
-      role === "Auto" &&
-      !(
-        (c.provider === "OpenRouter" &&
-          (!c.model || c.model.endsWith(":free"))) ||
-        ["LM Studio", "Ollama"].includes(c.provider)
-      )
-    ) {
-      if (c.provider !== "OpenRouter" || !c.allowPaid)
-        throw Error(
-          "Auto is limited to free or local models. Enable paid Auto requests in Models or choose a slot directly.",
-        );
-      if (!confirm(choice + " may incur charges. Authorize this one request?"))
-        return;
-    }
-    const text = (
-      input +
-      (draft
-        ? "\nDraft tasks now. Return a JSON array with title and body fields."
-        : "") +
-      (attached ? "\n" + attached : "")
-    ).trim();
-    if (
-      (last !== dest || attached) &&
+      step === "probe" &&
       !confirm(
-        "Send this conversation to " +
-          (c.url || c.provider) +
-          " · " +
-          (c.model || "default") +
-          "?\n\n" +
-          [...history.map((h) => h.content), text].join("\n").slice(-1800),
+        "Send a small test prompt without repository files? This uses your model allowance.",
       )
     )
       return;
-    const messages = [...history, { role: "user", content: text }];
-    B(true);
+    if (
+      step === "skill" &&
+      !confirm(
+        "Install or update the Tokenshare skill for this user? Other agents may share the same skill. Existing edits will be backed up.",
+      )
+    )
+      return;
+    setBusy(agent || "loading");
+    setNote("");
     try {
-      if (role === "Auto" && choice === "Smart") Used(used + 1);
-      const reply = await call(
-        "chat",
-        { role: choice, expected: c, messages, auto: role === "Auto" },
-        Partial,
-      );
-      H([...messages, { role: "assistant", content: reply.text }]);
-      L(dest);
-      A("");
-      I("");
-      if (draft) {
-        const arr = JSON.parse(
-          reply.text.replace(/^```(?:json)?|```$/g, "").trim(),
+      if (step) {
+        const result = await call("setup", { agent, step });
+        setNote(
+          result.message ||
+            "Setup updated. Start a new session to pick up changes.",
         );
-        if (
-          !Array.isArray(arr) ||
-          !arr.every(
-            (x) => typeof x.title === "string" && typeof x.body === "string",
-          )
-        )
-          throw Error("Invalid proposal. Ask for a revised task list.");
-        const tasks = arr.map((x) => ({
-          title: x.title,
-          body: x.body,
-          id: uuid(),
-        }));
-        D(tasks);
-        if (path && (await call("preferences", { path })).auto) {
-          for (const task of tasks) {
-            await call("submit", { ...task, path });
-            D((old) => old.filter((x) => x.id !== task.id));
-          }
-          load();
-          toast("Tasks published");
-        }
       }
+      setRows(await call("agents"));
+    } catch (e) {
+      setNote(e.message);
     } finally {
-      B(false);
-      Partial("");
+      setBusy("");
     }
   }
-  const c = data.models[role === "Auto" ? "Fast" : role];
+  effect(() => {
+    void update();
+  }, []);
+  const sessions = data.sessions.filter((s) => s.agent && s.repo === path);
+  async function launchAgent(agent) {
+    setBusy(agent);
+    try {
+      await shell(agent);
+      await update();
+    } finally {
+      setBusy("");
+    }
+  }
   return (
-    <div className="stack">
-      <div className="row tools">
-        <Zap />
-        <select value={role} onChange={(e) => R(e.target.value)}>
-          {["Fast", "Smart", "Auto"].map((s) => (
-            <option key={s}>{s}</option>
-          ))}
-        </select>
-        <span className="truncate">{c?.model || c?.provider}</span>
-        <i />
-        <button title="Configure models" onClick={() => open("Models")}>
-          <Settings2 />
-        </button>
-      </div>
-      {role === "Auto" && (
-        <div className="row tools">
-          Smart request limit
-          <input
-            type="number"
-            min="0"
-            value={cap}
-            onChange={(e) => Cap(+e.target.value)}
-          />
-          {used} used
+    <div className="scroll agent-page">
+      <div className="agent-inner">
+        <div className="row">
+          <label>AGENT WORKSPACE</label>
+          <i />
+          <button onClick={() => open("Prune old worktrees")}>
+            <Archive />
+            Recovery
+          </button>
+          <button
+            title="Refresh agents"
+            disabled={!!busy}
+            onClick={() => update()}
+          >
+            <RefreshCw />
+          </button>
         </div>
-      )}
-      <div className="scroll chat">
-        {!history.length && (
+        <h1>Start a session</h1>
+        <div className="row">
+          <button
+            className="repo-chip"
+            onClick={() => open("Repositories")}
+            title={path}
+          >
+            <FolderGit2 />
+            {path ? name(path) : "Connect repository"}
+            <ChevronDown />
+          </button>
+          <span className="truncate">
+            {path
+              ? "Additional agents get their own Git worktrees."
+              : "Connect a project to start coding."}
+          </span>
+        </div>
+        {note && <p role="status">{note}</p>}
+        {!rows.length && busy && <p>Checking installed agents…</p>}
+        <div className="agent-grid">
+          {rows.map((a) => (
+            <article key={a.agent}>
+              <div className="row">
+                <div className={"agent-icon " + a.agent}>
+                  {
+                    { Codex: ">_", OpenCode: "OC", Claude: "✳", Pi: "π" }[
+                      a.agent
+                    ]
+                  }
+                </div>
+                <div>
+                  <strong>{displayAgent(a.agent)}</strong>
+                  <div className="session-note" title={a.exe}>
+                    {a.exe ? a.version || "Detected" : "Not installed"}
+                  </div>
+                </div>
+              </div>
+              <div className="agent-line">
+                <span>{a.exe ? a.login : "CLI required"}</span>
+                {a.exe && !["Signed in", "Ready"].includes(a.login) && (
+                  <button
+                    disabled={!!busy}
+                    onClick={() => update(a.agent, "login")}
+                  >
+                    Sign in
+                  </button>
+                )}
+              </div>
+              <div className="agent-line" title={a.destination}>
+                <span>Skill · {a.skill}</span>
+                {a.skill !== "Current" && (
+                  <button
+                    disabled={!!busy}
+                    onClick={() => update(a.agent, "skill")}
+                  >
+                    {a.skill === "Missing" ? "Install skill" : "Update skill"}
+                  </button>
+                )}
+              </div>
+              <div className="row">
+                <button
+                  className="primary"
+                  disabled={!!busy}
+                  onClick={() =>
+                    !a.exe
+                      ? update(a.agent, "install")
+                      : path
+                        ? launchAgent(a.agent)
+                        : open("Repositories")
+                  }
+                >
+                  {busy === a.agent
+                    ? "Working…"
+                    : !a.exe
+                      ? "Install " + displayAgent(a.agent)
+                      : path
+                        ? "Start session"
+                        : "Connect repo"}
+                  <ArrowUpRight />
+                </button>
+                {a.exe && (
+                  <button
+                    disabled={!!busy}
+                    title="Test model access"
+                    onClick={() => update(a.agent, "probe")}
+                  >
+                    Test
+                  </button>
+                )}
+              </div>
+            </article>
+          ))}
+        </div>
+        {sessions.length > 0 && (
           <>
-            <div className="spark">
-              <Sparkles />
-            </div>
-            <h2>What are we building?</h2>
-            <p>Explore an idea, review a file or turn a plan into tasks.</p>
-            {[
-              "Plan a new feature",
-              "Suggest improvements",
-              "Break work into tasks",
-            ].map((x) => (
-              <button className="suggest" key={x} onClick={() => I(x + ": ")}>
-                {x}
+            <h3>Project sessions</h3>
+            {sessions.map((s) => (
+              <button key={s.id} className="option" onClick={() => attach(s)}>
+                <em className={s.state} />
+                {s.name}
+                <span className="truncate">{s.branch}</span>
+                {s.review?.iteration && (
+                  <small>Review {s.review.iteration}</small>
+                )}
+                <i />
+                {s.review?.stage || s.state}
                 <ArrowUpRight />
               </button>
             ))}
           </>
         )}
-        {history.map((h, i) => (
-          <pre className={h.role} key={i}>
-            {h.content}
-          </pre>
-        ))}
-        {drafts.map((item) => (
-          <TaskForm
-            key={item.id}
-            item={item}
-            done={() => D(drafts.filter((x) => x !== item))}
-          />
-        ))}
-        {busy && (partial ? <pre>{partial}</pre> : <p>Thinking…</p>)}
-        <div ref={end} />
-      </div>
-      {files.length > 0 && (
-        <select
-          onChange={async (e) => {
-            const file = e.target.value;
-            if (file) A(file + "\n" + (await call("file", { path, file })));
-            F([]);
-          }}
-        >
-          <option value="">Attach a file…</option>
-          {files.map((x) => (
-            <option key={x}>{x}</option>
-          ))}
-        </select>
-      )}
-      <div className="compose">
-        {attached && (
-          <button onClick={() => A("")}>
-            {attached.split("\n")[0]}
-            <X />
-          </button>
-        )}
-        <textarea
-          value={input}
-          placeholder="Message planner…"
-          onChange={(e) => I(e.target.value)}
-          onKeyDown={(e) => {
-            if (!e.shiftKey && e.key === "Enter" && !busy) {
-              e.preventDefault();
-              ask();
-            }
-          }}
-        />
-        <div className="row">
-          <button
-            title="Attach repository file"
-            disabled={!path}
-            onClick={async () => F(await call("files", { path }))}
-          >
-            <Paperclip />
-          </button>
-          <button disabled={busy} onClick={() => ask(true)}>
-            Draft tasks
-          </button>
-          <i />
-          <button
-            title="Send"
-            className="primary"
-            disabled={busy || !input.trim()}
-            onClick={() => ask()}
-          >
-            <ArrowUp />
-          </button>
-        </div>
+        <p>
+          Use the agent’s own sign-in. Install the skill before asking it to
+          queue work or report a completed change.
+        </p>
       </div>
     </div>
+  );
+}
+function Worktrees() {
+  const { open, attach, refresh } = use();
+  const [rows, setRows] = state<any[]>([]),
+    [selected, choose] = state<string[]>([]),
+    [days, age] = state(0),
+    [busy, B] = state(false);
+  async function load() {
+    const list = await call("worktrees");
+    setRows(list);
+    choose(list.filter((r) => r.safe).map((r) => r.id));
+  }
+  effect(() => {
+    void load();
+  }, []);
+  const shown = rows.filter(
+    (r) => Date.now() / 1000 - r.updated >= days * 86400,
+  );
+  async function prune(items, force = false) {
+    if (
+      !confirm(
+        force
+          ? "Permanently discard this worktree, its files and branch?\n" +
+              items[0].path +
+              "\n" +
+              items[0].changes +
+              "\n" +
+              items[0].commits
+          : "Remove " +
+              items.length +
+              " clean, merged worktree(s) and their session branches?",
+      )
+    )
+      return;
+    B(true);
+    try {
+      for (const r of items)
+        await call("prune", { id: r.id, preview: r.preview, force });
+    } finally {
+      B(false);
+      await load();
+    }
+  }
+  const safe = shown.filter((r) => r.safe && selected.includes(r.id));
+  return (
+    <>
+      <p>
+        Only closed agent worktrees appear here. Original checkouts and running
+        sessions are protected.
+      </p>
+      <select
+        aria-label="Worktree age"
+        value={days}
+        onChange={(e) => age(+e.target.value)}
+      >
+        {[0, 7, 30, 90].map((n) => (
+          <option key={n} value={n}>
+            {n ? "Older than " + n + " days" : "All ages"}
+          </option>
+        ))}
+      </select>
+      {!shown.length && <p>No archived worktrees in this range.</p>}
+      {shown.map((r) => (
+        <div className="archive-entry" key={r.id}>
+          <div className="row">
+            {r.safe && (
+              <input
+                type="checkbox"
+                checked={selected.includes(r.id)}
+                onChange={(e) =>
+                  choose(
+                    e.target.checked
+                      ? [...selected, r.id]
+                      : selected.filter((x) => x !== r.id),
+                  )
+                }
+              />
+            )}
+            <strong>
+              {name(r.repo)} · {r.agent}
+            </strong>
+            <i />
+            {r.safe ? "Merged" : r.blocked ? "Unavailable" : "Unfinished"}
+          </div>
+          <p>
+            {r.path} · {new Date(r.updated * 1000).toLocaleDateString()}
+          </p>
+          {r.blocked ? (
+            <p>{r.blocked}</p>
+          ) : (
+            <>
+              {(r.changes || r.commits) && (
+                <pre>
+                  {r.changes}
+                  {"\n"}
+                  {r.commits}
+                </pre>
+              )}
+              <div className="row">
+                <button
+                  disabled={busy}
+                  onClick={async () => {
+                    const s = await call("shell", {
+                      shell: r.agent,
+                      path: r.repo,
+                      recover: r.id,
+                    });
+                    open("");
+                    attach(s);
+                    refresh();
+                  }}
+                >
+                  Reopen
+                </button>
+                <i />
+                {!r.safe && (
+                  <button
+                    className="danger"
+                    disabled={busy}
+                    onClick={() => prune([r], true)}
+                  >
+                    Force delete…
+                  </button>
+                )}
+              </div>
+            </>
+          )}
+        </div>
+      ))}
+      <button
+        className="primary"
+        disabled={busy || !safe.length}
+        onClick={() => prune(safe)}
+      >
+        Prune selected ({safe.length})
+      </button>
+    </>
   );
 }
 function ScopedQueue() {
@@ -1361,6 +1840,7 @@ const components = {
   queue: ScopedQueue,
   log: Log,
   term: Term,
-  chat: Planner,
+  chat: Agents,
+  agents: Agents,
 };
 createRoot(document.getElementById("root")!).render(<App />);

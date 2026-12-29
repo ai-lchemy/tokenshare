@@ -60,10 +60,74 @@ class ModelTests(unittest.TestCase):
             patch.dict(models.ENDPOINTS, {k: self.url for k in models.ENDPOINTS})
         )
 
+    @patch.object(models, "executable", side_effect=lambda argv: argv)
+    @patch.object(models.subprocess, "run")
+    def test_codex_oauth(self, run, executable):
+        def status(code, text):
+            return subprocess.CompletedProcess([], code, "", text)
+
+        run.return_value = status(0, "Logged in using an API key")
+        with self.assertRaisesRegex(Error, "different login"):
+            models.codex_auth(True)
+        with self.assertRaisesRegex(Error, "Sign in"):
+            models.chat({"provider": models.OAUTH}, [])
+        self.assertEqual(run.call_count, 2)
+
+        run.side_effect = [
+            status(1, "Not logged in"), status(0, "success"),
+            status(0, "Logged in using ChatGPT"),
+        ]
+        self.assertEqual(models.codex_auth(True), {"connected": True})
+        self.assertEqual(run.call_args_list[-2].args[0], ["codex", "login"])
+
+    @patch.object(models, "executable", side_effect=lambda argv: argv)
+    @patch.object(models, "codex_auth", return_value={"connected": True})
+    def test_codex_picker(self, auth, executable):
+        import io
+
+        with patch.object(models.subprocess, "Popen") as spawn:
+            proc = spawn.return_value.__enter__.return_value
+            proc.stdin = io.StringIO()
+            proc.stdout = io.StringIO(
+                '{"id":1,"result":{}}\n'
+                '{"method":"notice"}\n'
+                '{"id":2,"result":{"data":[{"model":"internal","hidden":true}],"nextCursor":"b"}}\n'
+                '{"id":3,"result":{"data":[{"model":"sample","displayName":"Sample"}]}}\n'
+            )
+            self.assertEqual(models.codex_models(), {"sample": "Sample"})
+            self.assertEqual(json.loads(proc.stdin.getvalue().splitlines()[-1])["params"],
+                             {"cursor": "b"})
+        with patch.object(models.subprocess, "run") as run:
+            run.return_value = subprocess.CompletedProcess([], 0, "ok", "")
+            models.chat({"provider": models.OAUTH, "model": "sample"}, [])
+            self.assertIn("--model=sample", run.call_args.args[0])
+
+    def test_openai_session(self):
+        self.enterContext(patch.object(models, "_session_key", None))
+        self.enterContext(patch.object(models.keyring, "set_password",
+                                       side_effect=models.keyring.errors.InitError()))
+        save = self.enterContext(patch.object(models, "save"))
+        fast = {"provider": "OpenAI", "model": "gpt-6-luna"}
+        smart = dict(fast, model="gpt-5.4-mini")
+        with self.assertRaisesRegex(Error, "API key"):
+            models.catalog(fast)
+        fast["key"] = "stub-secret"
+        self.assertIn("paid", models.catalog(fast))
+        result = models.configure({"Fast": fast, "Smart": smart})
+        self.assertTrue(result["sessionOnly"])
+        self.assertNotIn("stub-secret", repr(save.call_args))
+        for c in (fast, smart):
+            self.assertEqual(models.credentials(c)[1]["Authorization"], "Bearer stub-secret")
+            self.assertEqual(models.chat(c, [{"role": "user", "content": "Hi"}]), "ok")
+            self.assertEqual(self.server.received["model"], c["model"])
+            if c is fast:
+                self.assertEqual(self.server.received["reasoning_effort"], "none")
+
     def test_adapters(self):
         for provider in [*models.ENDPOINTS, "Chat Completions", "Responses"]:
             c = {
                 "provider": provider,
+                "key": "stub" if provider == "OpenAI" else "",
                 "model": "" if provider == "OpenRouter" else "test",
                 "url": self.url,
             }

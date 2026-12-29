@@ -49,7 +49,12 @@ with tempfile.TemporaryDirectory() as d, sync_playwright() as pw:
     page.on("pageerror", lambda exc: print(exc.stack[:700]))
     page.goto(service.origin + "/#" + service.secret)
     page.get_by_text("Connected", exact=False).first.wait_for()
-    page.wait_for_timeout(600)
+    page.locator(".agent-grid article").nth(3).wait_for(timeout=40000)
+    assert page.locator(".agent-grid article").count() == 4
+    assert page.locator("aside").get_by_text("Planner", exact=True).count() == 0
+    page.get_by_text("Recovery", exact=True).first.click()
+    page.get_by_text("No archived worktrees in this range.").wait_for()
+    page.keyboard.press("Escape")
     Path(".tokenshare").mkdir(exist_ok=True)
     page.screenshot(path=".tokenshare/workspace.png")
     assert page.request.post(service.origin + "/api/shell", data={}).status == 401
@@ -91,7 +96,12 @@ with tempfile.TemporaryDirectory() as d, sync_playwright() as pw:
     page.locator(".xterm-screen").first.wait_for()
     page.wait_for_timeout(700)
     assert len(service.sessions) == 1
-    page.get_by_text("Stop", exact=True).first.click()
+    page.locator(".dv-default-tab-content").filter(has_text=sess.name).first.click(
+        button="right"
+    )
+    page.locator(".tab-menu").get_by_text("Detach").click()
+    assert not sess.done.is_set()
+    page.locator(".session-row").first.get_by_title("Close session").click()
     assert sess.done.wait(5)
     browser.close()
     print("Browser smoke passed")

@@ -45,7 +45,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--agent-command",
-        default=os.environ.get("TOKENSHARE_AGENT_COMMAND", "codex exec --full-auto -"),
+        default=os.environ.get(
+            "TOKENSHARE_AGENT_COMMAND", "codex exec --sandbox workspace-write -"
+        ),
     )
     parser.add_argument(
         "--poll-seconds",
@@ -66,10 +68,23 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--test-command", default=os.getenv("TOKENSHARE_TEST_COMMAND", "")
     )
+    parser.add_argument(
+        "--reviewer-command",
+        help="Fresh reviewer process reading a prompt on stdin and returning JSON evidence",
+    )
     return parser
 
 
 def main(argv: Sequence[str] | None = None) -> int:
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if argv and argv[0] in ("queue", "session"):
+        import bridge
+
+        bridge.main(argv)
+        return 0
+    import agents
+
+    agents.activate()
     args = build_parser().parse_args(argv)
     if args.web:
         from service import serve
@@ -121,6 +136,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     lambda project=project, item=item: (
                         args.approve_current or allowed(project, item)
                     ),
+                    reviewer_command=args.reviewer_command,
                 )
                 completed += 1
             if project.branch == project.target:
